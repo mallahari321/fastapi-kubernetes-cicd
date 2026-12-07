@@ -1,0 +1,123 @@
+
+name: FastAPI Kubernetes CI/CD
+
+on:
+  push:
+    branches:
+      - deployment
+
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE_NAME:  mallahari321/${{ github.repository }}
+
+jobs:
+
+  # Stage 1: Test application
+  test:
+    name: Run Python Tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+
+      - name: Run tests
+        run: |
+          python -m pytest -v
+
+  # Stage 2: Build and push Docker image
+  build:
+    name: Build and Push Image
+    needs: test
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Login to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ env.IMAGE_NAME }}:${{ github.sha }}
+            ${{ env.IMAGE_NAME }}:latest
+
+  # Stage 3: Deploy to Kubernetes
+  deploy:
+    name: Deploy to Minikube
+    needs: build
+    runs-on: self-hosted
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Verify Kubernetes
+        run: |
+          kubectl get nodes
+          helm version
+
+      - name: Create namespace
+        run: |
+          kubectl create namespace fastapi-dev \
+            --dry-run=client -o yaml | kubectl apply -f -
+
+      - name: Configure GHCR authentication
+        run: |
+          kubectl create secret docker-registry ghcr-secret \
+            --namespace fastapi-dev \
+            --docker-server=ghcr.io \
+            --docker-username="${{ github.actor }}" \
+            --docker-password="${{ secrets.GITHUB_TOKEN }}" \
+            --dry-run=client -o yaml | kubectl apply -f -
+
+      - name: Deploy using Helm
+        run: |
+          helm upgrade --install fastapi ./helm/fastapi \
+            --namespace fastapi-dev \
+            -f ./helm/fastapi/values-dev.yaml \
+            --set image.repository=${{ env.IMAGE_NAME }} \
+            --set image.tag=${{ github.sha }} \
+            --set image.pullPolicy=Always \
+            --atomic \
+            --wait \
+            --timeout 3m
+
+  # Stage 4: Manual rollback
+  rollback:
+    name: Rollback Helm Release
+    needs: deploy
+    runs-on: self-hosted
+    if: ${{ github.event_name == 'workflow_dispatch' }}
+
+    steps:
+      - name: Rollback
+        run: |
+          helm history fastapi -n fastapi-dev
+          helm rollback fastapi 0 \
+            --namespace fastapi-dev \
+            --wait \
+            --timeout 3m
